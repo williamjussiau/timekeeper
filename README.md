@@ -16,6 +16,12 @@ no cloud, no dependencies.
 - A guard against forgetting to stop the timer: it prompts when a timer has run
   very long or across a day, re-checks when you return to the tab, and flags any
   logged session over 8 hours so you can correct it or mark it as normal
+- Closing the page or putting the PC to sleep while a timer runs stops it at
+  that moment (after a 10-minute grace period), tagged "auto-stopped" in the
+  log. A background tab is never stopped this way, since the browser may put
+  it to sleep while you work elsewhere
+- Only one tab can run Timekeeper at a time: opening it again pauses the older
+  tab, so two copies cannot overwrite each other's data
 - A day timeline (tasks shown as shades of the project colour) and a multi-day
   "Recent days" view to compare days at a glance
 - A month calendar with each day coloured by the projects worked

@@ -187,6 +187,15 @@
   .tk-log-row.tk-long { box-shadow: inset 3px 0 0 var(--danger); }
   .tk-log-row.tk-long .tk-log-dur { color: var(--danger); font-weight: 600; }
   .tk-long-badge { background: none; border: none; padding: 0 0 0 3px; cursor: pointer; font-size: 12px; line-height: 1; }
+  /* auto-stopped tag: timer ended at the last-seen time (page closed / PC asleep); click to dismiss */
+  .tk-auto-badge { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px;
+    background: none; color: var(--ink-soft); font-size: 10px; line-height: 1.4; cursor: pointer; vertical-align: 1px; }
+  .tk-auto-badge:hover { color: var(--ink); border-color: var(--ink-faint); }
+  /* shown in place of the app once Timekeeper is opened in another tab */
+  .tk-retired { max-width: 420px; margin: 80px auto; padding: 24px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 12px; text-align: center; }
+  .tk-retired p { margin: 0 0 12px; color: var(--ink-soft); font-size: 14px; }
+  .tk-retired p:first-child { color: var(--ink); font-weight: 600; }
   .tk-count-warn { color: var(--danger); }
   .tk-log-del:hover { color: var(--danger); }
 
@@ -405,6 +414,7 @@
   // The window expands automatically if any tracked time falls outside it.
   const DAY_VIEW_START_HOUR = 8;  // left edge of "Today" and "Recent days"
   const DAY_VIEW_END_HOUR = 20;   // right edge (24 = midnight)
+  const CLOSED_GAP_MIN = 10;      // page unseen this long (closed, PC asleep) -> stop the timer at the last-seen time
   const LONG_ENTRY_HOURS = 8;     // a running timer or logged entry this long is probably a forgotten stop
   const STALE_REASK_HOURS = 2;    // after "keep it running", ask again about the same timer this much later
   // Cat mascot images live in the embedded-assets block at the end of this script (CAT_IMG / CAT_IDLE_IMG).
@@ -415,6 +425,9 @@
   let manualProjectId = null; // which project is selected in the manual-entry form
   let manualPrefill = null;   // {projectId, date, start, end} seeding the manual form from a timeline gap
   let tickHandle = null;
+  let lastSeen = null;          // {at: ms, kind: 'visible'|'hidden'|'closed'}: last time this page was known open (saved as tk-last-seen)
+  let pendingCut = null;        // auto-stopped entry whose notice waits until the tab is shown
+  let retired = false;          // true once Timekeeper was opened in another tab: this tab stops writing (see retire)
   let lastStaleCheck = 0;       // last time the stale-timer guard ran (debounces focus + visibilitychange)
   let staleAskedAt = 0;         // when the stale-timer prompt was last shown (ms); 0 = not yet for this timer
   let lastTickMinute = -1;      // wall-clock minute of the last live timeline refresh
@@ -439,10 +452,37 @@
     catch(e){ return null; }
   }
   function storageSet(key, val){
+    if (retired) return;
+    if (!ownsInstance()){ retire(); return; }
     try { localStorage.setItem(key, JSON.stringify(val)); } catch(e){ /* ignore */ }
   }
 
+  // Only one tab owns the data. Each page load claims it, so the newest tab
+  // wins; an older tab retires instead of writing its stale copy over the
+  // newer tab's data. It learns of the claim from the storage event, or at its
+  // next write or heartbeat if it was asleep when the claim happened.
+  const INSTANCE_ID = uid();
+  function claimInstance(){ try { localStorage.setItem('tk-instance', INSTANCE_ID); } catch(e){ /* ignore */ } }
+  function ownsInstance(){
+    try { const v = localStorage.getItem('tk-instance'); return v === null || v === INSTANCE_ID; }
+    catch(e){ return true; }
+  }
+  function retire(){
+    if (retired) return;
+    retired = true;
+    stopTicking();
+    document.title = 'Timekeeper (open in another tab)';
+    root.innerHTML = `<div class="tk-retired">
+      <p>Timekeeper is open in another tab.</p>
+      <p>This tab is paused so the two cannot overwrite each other's data.</p>
+      <button class="tk-btn tk-btn-start" id="tk-retired-btn">Use it here instead</button>
+    </div>`;
+    // reloading claims the data for this tab and retires the other one
+    document.getElementById('tk-retired-btn').addEventListener('click', () => location.reload());
+  }
+
   function loadAll(){
+    claimInstance();  // before reading, so an older open tab can no longer write
     projects = storageGet('tk-projects') || [];
     tasks = storageGet('tk-tasks') || [];
     entries = storageGet('tk-entries') || [];
@@ -459,13 +499,25 @@
     setFavicon();
     migrateToTasks();
     ensureBreakProject();
+    const ls = storageGet('tk-last-seen');
+    lastSeen = ls && typeof ls === 'object' ? ls : null; // an older plain-number stamp has no kind: ignore it
+    const cut = checkLastSeen();  // closed or asleep with a timer running: stop it at the last-seen time
     guardStaleTimer();
     render();
     updateTitle();
     if (activeTimer) startTicking();
+    if (cut) setTimeout(() => notifyCut(cut), 0); // after the first paint
+    setInterval(heartbeat, 30000);
     document.addEventListener('keydown', onKeydown);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') recheckStaleTimer(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible'){
+        recheckStaleTimer();      // runs the heartbeat first
+        if (pendingCut) notifyCut(pendingCut);
+      } else heartbeat();
+    });
     if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => heartbeat('closed'));
+      window.addEventListener('storage', ev => { if (ev.key === 'tk-instance' && !ownsInstance()) retire(); });
       window.addEventListener('beforeunload', onBeforeUnload);
       window.addEventListener('focus', recheckStaleTimer);
     }
@@ -500,7 +552,58 @@
   // Data is already saved on every change, but warn before leaving while a
   // timer is still running so it isn't left tracking by accident.
   function onBeforeUnload(ev){
+    if (retired) return;
     if (activeTimer){ ev.preventDefault(); ev.returnValue = ''; return ''; }
+  }
+
+  // "Last seen": while the page is open it stamps the time every 30 s, and when
+  // the tab is hidden or closed, with the page's state: visible, hidden or closed.
+  // A gap over CLOSED_GAP_MIN after a "visible" stamp means the PC slept (a
+  // visible page keeps ticking); after a "closed" stamp, the page was closed.
+  // Either way the running timer is ended at the stamp. A gap after a "hidden"
+  // stamp is left alone: the browser may have put the background tab to sleep
+  // (Edge sleeping tabs, Memory Saver) while the user kept working. The stale
+  // guard still catches a timer left running for hours.
+  function touchLastSeen(kind){
+    lastSeen = { at: Date.now(), kind: kind || (document.visibilityState === 'hidden' ? 'hidden' : 'visible') };
+    storageSet('tk-last-seen', lastSeen);
+  }
+  // Ends the timer at the last stamp if the gap since it calls for it.
+  // Returns the entry it logged, else null (also when the cut stretch was under 5 s).
+  function checkLastSeen(){
+    if (!activeTimer || !lastSeen || lastSeen.kind === 'hidden') return null;
+    if (Date.now() - lastSeen.at < CLOSED_GAP_MIN * 60000) return null;
+    const startMs = new Date(activeTimer.start).getTime();
+    if (lastSeen.at <= startMs) return null; // stamp predates this timer; leave it to the stale guard
+    const entry = { id: uid(), projectId: activeTimer.projectId, taskId: activeTimer.taskId, start: activeTimer.start,
+      end: new Date(lastSeen.at).toISOString(), note: '', autoStopped: true };
+    const logged = durationOf(entry) >= 5;
+    if (logged) entries.push(entry);
+    activeTimer = null;
+    storageSet('tk-entries', entries);
+    storageSet('tk-active-timer', null);
+    return logged ? entry : null;
+  }
+  // Check the gap first, then stamp, so a new stamp never hides the gap before it.
+  function heartbeat(kind){
+    if (retired) return;
+    if (!ownsInstance()){ retire(); return; }
+    const had = activeTimer;
+    const cut = checkLastSeen();
+    touchLastSeen(kind);
+    if (had && !activeTimer){ stopTicking(); updateTitle(); render(); }
+    if (cut) setTimeout(() => notifyCut(cut), 0);
+  }
+  // A hidden tab's alert can be dismissed unseen, so hold it until the tab is shown.
+  function notifyCut(entry){
+    if (document.visibilityState === 'hidden'){ pendingCut = entry; return; }
+    pendingCut = null;
+    const p = projects.find(pr => pr.id === entry.projectId);
+    const t = tasks.find(tk => tk.id === entry.taskId);
+    const name = [p && p.name, t && t.name].filter(Boolean).join(' · ') || 'a task';
+    const end = new Date(entry.end).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+    alert('"' + name + '" was still running when Timekeeper was closed or the PC went to sleep.\n\n' +
+      'It was stopped at ' + end + ', the last time the page was open. You can adjust it in the Log.');
   }
 
   // If a timer has been left running for a very long time (>= 8h) or across a
@@ -540,7 +643,8 @@
   // this a tab that never reloads would never re-check. Debounced so the paired
   // focus + visibilitychange events don't prompt twice.
   function recheckStaleTimer(){
-    if (!activeTimer) return;
+    heartbeat();                  // cut a sleep gap at the last stamp before the stale prompt can ask about it
+    if (retired || !activeTimer) return;
     if (Date.now() - lastStaleCheck < 1500) return;
     const had = activeTimer;
     guardStaleTimer();            // may block on a prompt()
@@ -553,6 +657,7 @@
   }
 
   function onKeydown(ev){
+    if (retired) return;
     const tag = (ev.target && ev.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
     if (ev.key === 'Escape' && activeTimer){ ev.preventDefault(); stopTimer(); }
@@ -691,6 +796,7 @@
     if (activeTimer) stopTimer(true); // switching tasks pauses the previous one
     activeTimer = { projectId, taskId, start: new Date().toISOString() };
     staleAskedAt = 0;             // fresh session: a future forgotten stop should be caught again
+    touchLastSeen();
     lastTask = { projectId, taskId };
     storageSet('tk-active-timer', activeTimer);
     storageSet('tk-last-task', lastTask);
@@ -901,6 +1007,7 @@
     if (!dateStr || !startStr || !endStr){ alert('Date, start and end are all required.'); return; }
     const r = parseSession(dateStr, startStr, endStr); if (!r) return;
     e.start = r.start.toISOString(); e.end = r.end.toISOString(); e.note = note || '';
+    delete e.autoStopped;         // the user has reviewed it: drop the "auto-stopped" tag
     editingEntryId = null;
     storageSet('tk-entries', entries);
     render();
@@ -1026,6 +1133,7 @@
   }
 
   function render(){
+    if (retired) return;          // the "open in another tab" notice stays in place
     const today = new Date();
     const dateStr = today.toLocaleDateString(undefined, { weekday:'long', month:'short', day:'numeric' });
 
@@ -1489,7 +1597,7 @@
       const longBadge = long ? ` <button class="tk-long-badge" data-ack-long="${e.id}" title="Long session (${Math.round(durationOf(e)/3600)}h) — did you forget to stop it? Click to mark as normal.">⚠</button>` : '';
       return `<div class="tk-log-row${long ? ' tk-long' : ''}">
         <span class="tk-dot" style="background:${p?p.color:'#ccc'}"></span>
-        <div class="tk-log-proj">${label}${e.note ? `<span class="tk-log-note">${escapeHtml(e.note)}</span>` : ''}</div>
+        <div class="tk-log-proj">${label}${e.autoStopped ? ` <button class="tk-auto-badge" data-ack-auto="${e.id}" title="Stopped automatically at the last time Timekeeper was open (page closed or PC asleep). Click to dismiss.">auto-stopped</button>` : ''}${e.note ? `<span class="tk-log-note">${escapeHtml(e.note)}</span>` : ''}</div>
         <div class="tk-log-date">${s.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'})} · ${s.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</div>
         <div class="tk-log-dur">${fmtHM(durationOf(e))}${longBadge}</div>
         <button class="tk-log-del" data-edit-entry="${e.id}" title="Edit entry">✎</button>
@@ -1838,6 +1946,13 @@
     });
     root.querySelectorAll('[data-ack-long]').forEach(el => {
       el.addEventListener('click', () => { ackLong[el.getAttribute('data-ack-long')] = true; storageSet('tk-ack-long', ackLong); render(); });
+    });
+
+    root.querySelectorAll('[data-ack-auto]').forEach(el => {
+      el.addEventListener('click', () => {
+        const en = entries.find(x => x.id === el.getAttribute('data-ack-auto'));
+        if (en){ delete en.autoStopped; storageSet('tk-entries', entries); render(); }
+      });
     });
 
     const logToggle = document.getElementById('tk-log-toggle');
